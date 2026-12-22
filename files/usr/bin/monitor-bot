@@ -4,10 +4,16 @@
 . /usr/lib/monitor/configs.sh || exit 1
 . /usr/lib/monitor/utils.sh
 . /usr/lib/monitor/telegram.sh
-. /usr/lib/monitor/checks.sh
 . /usr/lib/monitor/mac_acl.sh
+. /usr/lib/monitor/checks.sh
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
+
+# Ficar parado em vez de sair: o procd reinicia sem limite (respawn retry=0).
+if [ "$MONITOR_CONFIG_OK" != "1" ]; then
+    while :; do sleep 3600; done
+fi
+
 [ -f "$BLOCKLIST" ] || touch "$BLOCKLIST" 2>/dev/null || true
 
 STATE_FILE="${STATE_DIR}/telegram_flow_state"
@@ -23,8 +29,8 @@ process_status() {
     LOAD=$(awk '{print $1,$2,$3}' /proc/loadavg)
     MEM=$(mem_usage_percent)
 
-    WAN1_UP=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up')
-    WAN2_UP=$(ubus call network.interface.wan2 status 2>/dev/null | jsonfilter -e '@.up')
+    WAN1_UP=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+    WAN2_UP=$(ubus call network.interface.wan2 status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
     WAN1_ST=$([ "$WAN1_UP" = "true" ] && echo "ligada" || echo "desligada")
     WAN2_ST=$([ "$WAN2_UP" = "true" ] && echo "ligada" || echo "desligada")
 
@@ -73,218 +79,180 @@ process_nao_autorizados() {
     _f="$STATE_DIR/mac_comando_lista.tmp"
     checks_collect_unknown_neighbors "$_f"
     if [ ! -s "$_f" ]; then
-        send_message "✅ Nenhum equipamento fora da mac_allowlist na vizinhança ARP (IPv4) neste momento."
+        send_message "✅ Nenhum dispositivo fora da allowlist na rede (IPv4) neste momento."
         rm -f "$_f"
         return
     fi
     _n=$(wc -l < "$_f" | tr -d ' ')
-    _list=$(checks_format_unknown_plain "$_f")
-    rm -f "$_f"
-
-    _head="📋 Fora da allowlist ($_n):
-
-"
-    _all="$_head$_list"
-    _max=4000
-    _tlen=$(printf '%s' "$_all" | wc -c | tr -d ' ')
-    if [ "${_tlen:-0}" -le "$_max" ]; then
-        send_message "$_all"
-        return
-    fi
-    _p1=$(printf '%s' "$_all" | head -c 3950)
-    send_message "$_p1
-
-… (mensagem longa — parte 2 segue)"
-    _p2=$(printf '%s' "$_all" | dd bs=1 skip=3950 2>/dev/null)
-    [ -n "$_p2" ] && send_message "… continuação:
-
-$_p2"
+    {
+        echo "📋 Fora da allowlist ($_n):"
+        echo
+        checks_format_unknown_plain "$_f"
+        echo
+        echo "Autorizar: /adiciona_mac <mac>"
+        echo "Bloquear: /bloqueia_mac <mac>"
+    } > "$_f.msg"
+    send_file_in_chunks "$_f.msg"
+    rm -f "$_f" "$_f.msg"
 }
 
-# Prazo /bloqueio_sim|nao → bloqueio automático (ficheiros em block_prompt/)
-process_block_prompt_deadlines() {
-    checks_ensure_state
-    _pd="$STATE_DIR/block_prompt"
-    _lim="${BLOCK_PROMPT_SECS:-600}"
-    [ -d "$_pd" ] || return 0
-    _now=$(date +%s)
-    for _fp in "$_pd"/*; do
-        [ -f "$_fp" ] || continue
-        _slug=$(basename "$_fp")
-        MAC=$(echo "$_slug" | tr '_' ':')
-        . "$_fp"
-        [ "$STATUS" = "pending" ] || continue
-        _elapsed=$((_now - ASKED_AT))
-        [ "$_elapsed" -lt "$_lim" ] && continue
-        [ -f "$BLOCKLIST" ] || touch "$BLOCKLIST"
-        monitor_mac_file_remove_line "$ALLOWLIST" "$MAC"
-        grep -qxF "$MAC" "$BLOCKLIST" 2>/dev/null || echo "$MAC" >> "$BLOCKLIST"
-        rm -f "$_fp"
-        monitor_apply_mac_acl
-        send_message "MAC $MAC bloqueado automaticamente (sem resposta em $((_lim / 60)) min)."
-        log_action "auto-block prazo $MAC"
-    done
+is_mac() {
+    echo "$1" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
 }
 
+# Traduz o código de monitor_mac_authorize / monitor_mac_block. $2=mensagem de sucesso.
+reply_acl_result() {
+    case "$1" in
+        0) send_message "$2" ;;
+        1) send_message "⚠️ Outra alteração de MAC em curso; nada foi alterado. Tente de novo." ;;
+        2) send_message "⚠️ Lista gravada para $MAC, mas o nft falhou: a regra não está ativa. Ver /logs." ;;
+        3) send_message "🛡 $MAC é infraestrutura protegida (router, gateway ou MAC_PROTECTED) e não pode ser bloqueado." ;;
+    esac
+}
+
+# $1=sim|nao $2=MAC
 process_bloqueio_cmd() {
-    _op="$1"
-    _text="$2"
-    MAC=$(echo "$_text" | awk '{print $2}' | tr 'A-Z' 'a-z')
-    echo "$MAC" | grep -qE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' || {
-        send_message "Uso: /bloqueio_sim aa:bb:cc:dd:ee:ff
-ou: /bloqueio_nao aa:bb:cc:dd:ee:ff"
+    MAC="$2"
+    if ! is_mac "$MAC"; then
+        send_message "Uso: /bloqueio_$1 aa:bb:cc:dd:ee:ff"
         return
-    }
+    fi
     checks_ensure_state
-    _slug=$(echo "$MAC" | tr ':' '_')
-    _pf="$STATE_DIR/block_prompt/$_slug"
+    _bslug=$(checks_mac_to_slug "$MAC")
 
-    if [ ! -f "$_pf" ]; then
-        send_message "Nao ha pedido pendente para $MAC (ja tratado ou expirou)."
+    if [ ! -f "$STATE_DIR/block_prompt/$_bslug" ]; then
+        send_message "Não há pedido pendente para $MAC (já tratado ou expirou)."
         return
     fi
 
-    if [ "$_op" = "nao" ]; then
-        rm -f "$_pf"
-        : > "$STATE_DIR/block_prompt_ignore/$_slug"
-        send_message "OK — $MAC nao sera bloqueado por este alerta. Se voltar a aparecer, pediremos de novo."
+    if [ "$1" = "nao" ]; then
+        rm -f "$STATE_DIR/block_prompt/$_bslug"
+        : > "$STATE_DIR/block_prompt_ignore/$_bslug"
+        send_message "🔕 $MAC não será bloqueado. Fica ignorado até o router reiniciar ou até ser autorizado com /adiciona_mac."
         log_action "bloqueio_nao $MAC"
         return
     fi
 
-    rm -f "$_pf"
-    [ -f "$BLOCKLIST" ] || touch "$BLOCKLIST"
-    monitor_mac_file_remove_line "$ALLOWLIST" "$MAC"
-    grep -qxF "$MAC" "$BLOCKLIST" 2>/dev/null || echo "$MAC" >> "$BLOCKLIST"
-    monitor_apply_mac_acl
-    send_message "MAC $MAC adicionado à blocklist (confirmacao manual)."
-    log_action "bloqueio_sim $MAC"
+    monitor_mac_block "$MAC"
+    _res=$?
+    reply_acl_result "$_res" "⛔ $MAC bloqueado."
+    log_action "bloqueio_sim $MAC (resultado $_res)"
 }
 
 cancel_flow() {
     rm -f "$STATE_FILE"
-    send_message "Operacao cancelada."
+    send_message "Operação cancelada."
     log_action "Operacao cancelada pelo usuario"
 }
 
-mac_exists() {
-    grep -iq "^$1$" "$ALLOWLIST" 2>/dev/null
-}
+# $1=adiciona|bloqueia $2=MAC em minúsculas. Pede a senha.
+ask_password() {
+    if ! is_mac "$2"; then
+        send_message "MAC inválido. Use aa:bb:cc:dd:ee:ff ou /cancelar."
+        return
+    fi
+    MAC="$2"
+    if [ "$1" = "adiciona" ]; then
+        if monitor_mac_in_file "$MAC" "$ALLOWLIST"; then
+            rm -f "$STATE_FILE"
+            send_message "$MAC já está na allowlist."
+            return
+        fi
+        printf 'STEP=WAIT_PASS\nMAC=%s\n' "$MAC" > "$STATE_FILE"
+        send_message "✅ Autorizar $MAC?
 
-block_mac_exists() {
-    grep -iq "^$1$" "$BLOCKLIST" 2>/dev/null
+Digite a senha (SECRET) ou /cancelar."
+        return
+    fi
+
+    if monitor_mac_in_file "$MAC" "$BLOCKLIST"; then
+        rm -f "$STATE_FILE"
+        send_message "$MAC já está na blocklist."
+        return
+    fi
+    if monitor_mac_is_protected "$MAC"; then
+        rm -f "$STATE_FILE"
+        reply_acl_result 3
+        return
+    fi
+    _note=""
+    monitor_mac_in_file "$MAC" "$ALLOWLIST" && _note="
+Está na allowlist e será retirado dela."
+    printf 'STEP=WAIT_PASS_BLOQ\nMAC=%s\n' "$MAC" > "$STATE_FILE"
+    send_message "⛔ Bloquear $MAC?$_note
+
+Digite a senha (SECRET) ou /cancelar."
 }
 
 process_flow() {
-    [ ! -f "$STATE_FILE" ] && return
     . "$STATE_FILE"
 
     case "$STEP" in
         "WAIT_MAC")
-            echo "$1" | grep -qE '^([A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}$' || {
-                send_message "MAC invalido (use aa:bb:cc:dd:ee:ff)."
-                return
-            }
-
-            MAC=$(echo "$1" | tr '[:upper:]' '[:lower:]')
-
-            if mac_exists "$MAC"; then
-                send_message "Este MAC ja esta na allowlist."
-                cancel_flow
-                return
-            fi
-
-            echo "STEP=WAIT_PASS
-MAC=$MAC" > "$STATE_FILE"
-
-            send_message "Autorizar este MAC (apenas ficheiro allowlist + nft)?
-
-MAC: $MAC
-
-Digite a senha (SECRET):"
+            ask_password adiciona "$(echo "$1" | tr 'A-Z' 'a-z' | tr -d ' ')"
         ;;
-
-        "WAIT_PASS")
-            if [ "$1" != "$SECRET" ]; then
-                send_message "Senha incorreta. Cancelado."
-                log_action "Tentativa com senha incorreta (allowlist) MAC $MAC"
-                cancel_flow
-                return
-            fi
-
-            [ -f "$ALLOWLIST" ] || touch "$ALLOWLIST"
-            monitor_mac_file_remove_line "$BLOCKLIST" "$MAC"
-            grep -qxF "$MAC" "$ALLOWLIST" 2>/dev/null || echo "$MAC" >> "$ALLOWLIST"
-            rm -f "${STATE_DIR}/block_prompt/$(echo "$MAC" | tr ':' '_')"
-            rm -f "${STATE_DIR}/block_prompt_ignore/$(echo "$MAC" | tr ':' '_')"
-
-            monitor_apply_mac_acl
-
-            send_message "MAC autorizado (allowlist). Se nft aplicou, trafego segue as regras em /etc/monitor (MAC_ENFORCE / blocklist)."
-            log_action "Allowlist + $MAC (sem DHCP estatico)"
-            rm -f "$STATE_FILE"
-        ;;
-
         "WAIT_MAC_BLOQ")
-            echo "$1" | grep -qE '^([A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}$' || {
-                send_message "MAC invalido."
-                return
-            }
-
-            MAC=$(echo "$1" | tr '[:upper:]' '[:lower:]')
-
-            if block_mac_exists "$MAC"; then
-                send_message "Este MAC ja esta na blocklist."
-                cancel_flow
-                return
-            fi
-
-            echo "STEP=WAIT_PASS_BLOQ
-MAC=$MAC" > "$STATE_FILE"
-
-            send_message "Bloquear este MAC na bridge (DROP nft)?
-
-MAC: $MAC
-
-Retira da allowlist se estiver. Digite a senha:"
+            ask_password bloqueia "$(echo "$1" | tr 'A-Z' 'a-z' | tr -d ' ')"
         ;;
-
-        "WAIT_PASS_BLOQ")
+        "WAIT_PASS"|"WAIT_PASS_BLOQ")
+            rm -f "$STATE_FILE"
             if [ "$1" != "$SECRET" ]; then
-                send_message "Senha incorreta. Cancelado."
-                log_action "Tentativa com senha incorreta (blocklist) MAC $MAC"
-                cancel_flow
+                send_message "Senha incorreta. Operação cancelada."
+                log_action "Senha incorreta ($STEP) MAC $MAC"
                 return
             fi
+            if [ "$STEP" = "WAIT_PASS" ]; then
+                monitor_mac_authorize "$MAC"
+                _res=$?
+                reply_acl_result "$_res" "✅ $MAC autorizado (allowlist)."
+                log_action "Allowlist + $MAC (resultado $_res)"
+            else
+                monitor_mac_block "$MAC"
+                _res=$?
+                reply_acl_result "$_res" "⛔ $MAC bloqueado."
+                log_action "Blocklist + $MAC (resultado $_res)"
+            fi
+        ;;
+    esac
+}
 
-            [ -f "$BLOCKLIST" ] || touch "$BLOCKLIST"
-            monitor_mac_file_remove_line "$ALLOWLIST" "$MAC"
-            grep -qxF "$MAC" "$BLOCKLIST" 2>/dev/null || echo "$MAC" >> "$BLOCKLIST"
-            rm -f "${STATE_DIR}/block_prompt/$(echo "$MAC" | tr ':' '_')"
-
-            monitor_apply_mac_acl
-
-            send_message "MAC bloqueado (blocklist + nft). Retirado da allowlist se existia."
-            log_action "Blocklist + $MAC"
-            rm -f "$STATE_FILE"
+# Separa comando e argumento: tira @nome_do_bot, espaços extra e aceita /comando_aabbccddeeff.
+parse_command() {
+    set -f
+    set -- $1
+    set +f
+    _cmd="${1%%@*}"
+    _arg=$(echo "$2" | tr 'A-Z' 'a-z')
+    case "$_cmd" in
+        /adiciona_mac_*|/bloqueia_mac_*|/bloqueio_sim_*|/bloqueio_nao_*)
+            _arg=$(echo "${_cmd##*_}" | tr 'A-Z' 'a-z' | sed -e 's/../&:/g' -e 's/:$//')
+            _cmd="${_cmd%_*}"
         ;;
     esac
 }
 
 handle_command() {
-    _text="$1"
+    parse_command "$1"
 
-    case "$_text" in
+    case "$_cmd" in
         "/status")
             process_status
         ;;
         "/adiciona_mac")
-            echo "STEP=WAIT_MAC" > "$STATE_FILE"
-            send_message "Envie o MAC (aa:bb:cc:dd:ee:ff). Depois pediremos a senha. Sem reserva DHCP — só allowlist + nft. /cancelar"
+            if [ -n "$_arg" ]; then
+                ask_password adiciona "$_arg"
+            else
+                echo "STEP=WAIT_MAC" > "$STATE_FILE"
+                send_message "Envie o MAC a autorizar (aa:bb:cc:dd:ee:ff) ou /cancelar."
+            fi
         ;;
         "/bloqueia_mac")
-            echo "STEP=WAIT_MAC_BLOQ" > "$STATE_FILE"
-            send_message "MAC a bloquear (aa:bb:...). Remove da allowlist e acrescenta à blocklist (nft DROP). /cancelar"
+            if [ -n "$_arg" ]; then
+                ask_password bloqueia "$_arg"
+            else
+                echo "STEP=WAIT_MAC_BLOQ" > "$STATE_FILE"
+                send_message "Envie o MAC a bloquear (aa:bb:cc:dd:ee:ff) ou /cancelar."
+            fi
         ;;
         "/cancelar")
             cancel_flow
@@ -307,7 +275,7 @@ handle_command() {
         ;;
         "/check_ddos")
             [ -x /usr/bin/monitor-network ] && /usr/bin/monitor-network ddos-notify >/dev/null 2>&1 &
-            send_message "Diagnostico DDoS/conexoes em background (Telegram)."
+            send_message "Diagnóstico DDoS/conexões em background."
         ;;
         "/check_portas")
             [ -x /usr/bin/monitor-network ] && /usr/bin/monitor-network portscan >/dev/null 2>&1 &
@@ -320,7 +288,7 @@ handle_command() {
         "/restart")
             send_message "Reiniciando o serviço monitor..."
             log_action "restart solicitado pelo utilizador"
-            nohup sh -c 'sleep 3 && /etc/init.d/monitor restart' >/dev/null 2>&1 &
+            ( trap '' HUP TERM; sleep 3; /etc/init.d/monitor restart ) >/dev/null 2>&1 &
         ;;
         "/logs")
             _log="${LOG_DIR}/monitor.log"
@@ -348,11 +316,11 @@ $_alines"
         "/nao_autorizados"|"/macs_bloqueados")
             process_nao_autorizados
         ;;
-        /bloqueio_sim*)
-            process_bloqueio_cmd sim "$_text"
+        "/bloqueio_sim")
+            process_bloqueio_cmd sim "$_arg"
         ;;
-        /bloqueio_nao*)
-            process_bloqueio_cmd nao "$_text"
+        "/bloqueio_nao")
+            process_bloqueio_cmd nao "$_arg"
         ;;
         "/help"|"/ajuda"|"/start")
             send_message "📋 MONITOR — Ajuda
@@ -360,12 +328,15 @@ $_alines"
 📊 Estado
   /status — uptime, load, RAM, IP público WAN + WAN2, rota default
 
-🛡 MAC (allowlist / blocklist + nft)
-  /adiciona_mac — autorizar MAC (só ficheiro; sem DHCP estático)
-  /bloqueia_mac — bloquear MAC (DROP na bridge se nft OK)
-  Novo MAC detetado: pergunta com /bloqueio_sim ou /bloqueio_nao (10 min → bloqueio auto)
-  /nao_autorizados — listar fora da allowlist
-  /cancelar — cancelar fluxo
+🛡 MAC (allowlist / blocklist)
+  /adiciona_mac [mac] — autorizar (pede senha)
+  /bloqueia_mac [mac] — bloquear (pede senha)
+  /bloqueio_sim <mac> — bloquear já um dispositivo do alerta
+  /bloqueio_nao <mac> — ignorar até o router reiniciar
+  /nao_autorizados — listar dispositivos fora da allowlist
+  /macs_bloqueados — igual a /nao_autorizados (não mostra a blocklist)
+  /cancelar — cancelar operação
+  Dispositivo novo sem resposta em $(((BLOCK_PROMPT_SECS + 59) / 60)) min → bloqueio automático
 
 🔧 Checagens (background → alertas Telegram)
   /checks — todas as checagens de rede
@@ -383,13 +354,17 @@ $_alines"
 ℹ️ /help"
         ;;
         *)
-            process_flow "$_text"
+            if [ -f "$STATE_FILE" ]; then
+                process_flow "$1"
+            else
+                send_message "Comando desconhecido. Ver /help."
+            fi
         ;;
     esac
 }
 
 process_updates() {
-    process_block_prompt_deadlines
+    checks_process_block_deadlines
 
     RESPONSE=$(get_updates) || RESPONSE=""
 

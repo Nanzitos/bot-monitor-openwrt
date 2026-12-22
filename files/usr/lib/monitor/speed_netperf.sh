@@ -96,7 +96,7 @@ Ou reinstala <code>monitor</code> depois de <code>opkg update</code> (dependênc
 
     _body=""
     for _u in wan wan2; do
-        _up=$(ubus call "network.interface.${_u}" status 2>/dev/null | jsonfilter -e '@.up')
+        _up=$(ubus call "network.interface.${_u}" status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
         [ "$_up" != "true" ] && continue
         _dev=$(checks_iface_dev "$_u")
         [ -z "$_dev" ] && continue
