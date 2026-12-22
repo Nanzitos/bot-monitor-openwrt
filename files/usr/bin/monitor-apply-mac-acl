@@ -1,5 +1,10 @@
 #!/bin/sh
 # Aplica /etc/monitor/mac_allowlist + mac_blocklist no nftables (bridge).
 . /usr/lib/monitor/mac_acl.sh
-monitor_apply_mac_acl
+if monitor_lock acl 15; then
+    monitor_apply_mac_acl
+    monitor_unlock acl
+else
+    monitor_log "mac_acl: outra aplicacao em curso"
+fi
 exit 0

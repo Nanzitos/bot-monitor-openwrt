@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=monitor
 PKG_VERSION:=1.0
-PKG_RELEASE:=9
+PKG_RELEASE:=10
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -57,8 +57,8 @@ define Package/monitor/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 [ -f /etc/crontabs/root ] || exit 0
-grep -v -e '/usr/bin/monitor-clear-logs' -e '/usr/bin/monitor-network' /etc/crontabs/root > /tmp/monitor-cron.tmp 2>/dev/null && \
-	mv /tmp/monitor-cron.tmp /etc/crontabs/root
+grep -v -e '/usr/bin/monitor-clear-logs' -e '/usr/bin/monitor-network' /etc/crontabs/root > /tmp/monitor-cron.tmp 2>/dev/null
+[ $$? -le 1 ] && mv /tmp/monitor-cron.tmp /etc/crontabs/root
 [ -x /etc/init.d/cron ] && /etc/init.d/cron reload 2>/dev/null || true
 exit 0
 endef

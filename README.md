@@ -26,6 +26,10 @@ Edita `/etc/monitor/config.env` com os teus tokens Telegram e activa o serviço:
 /etc/init.d/monitor start
 ```
 
+> O serviço só arranca com `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_USER_ID` e `SECRET` preenchidos.
+>
+> **A atualizar da r9 ou anterior?** Lê primeiro [Atualização para a r10](docs/servicos-e-logs.md): o bloqueio por MAC passa a ter efeito real.
+
 ## Dependências
 
 | Pacote | Instalação |
@@ -34,6 +38,7 @@ Edita `/etc/monitor/config.env` com os teus tokens Telegram e activa o serviço:
 | `curl` | `opkg install curl` |
 | `jsonfilter` | `opkg install jsonfilter` |
 | `nft` | incluído no OpenWrt (nftables) |
+| `kmod-nft-bridge` | recomendado: `opkg install kmod-nft-bridge` |
 
 ## Documentação completa
 

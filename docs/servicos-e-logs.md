@@ -6,8 +6,8 @@ Este documento descreve o que o pacote **monitor** arranca no OpenWrt, onde escr
 
 | Componente | Ficheiro | Função |
 |--------------|----------|--------|
-| **Init** | `/etc/init.d/monitor` | `start`: corre **`monitor-apply-mac-acl`** (nft MAC) e depois o **`monitor-bot`** em segundo plano. `stop`: `killall monitor-bot`. Ordem: `START=99`. |
-| **ACL MAC (nft)** | `/usr/bin/monitor-apply-mac-acl` | Lê **`/etc/monitor/mac_allowlist`** e **`mac_blocklist`**, recria a tabela **`bridge monitor_acl`** (`/usr/lib/monitor/mac_acl.sh`). Chamado no boot e após `/adiciona_mac` / `/bloqueia_mac`. Requer **`nft`**. |
+| **Init** | `/etc/init.d/monitor` | `start`: corre **`monitor-apply-mac-acl`** (nft MAC) e depois o **`monitor-bot`** em segundo plano. Gerido pelo procd (reinício automático). Ordem: `START=99`. |
+| **ACL MAC (nft)** | `/usr/bin/monitor-apply-mac-acl` | Lê **`/etc/monitor/mac_allowlist`** e **`mac_blocklist`**, recria a tabela **`bridge monitor_acl`** (`/usr/lib/monitor/mac_acl.sh`). Chamado no boot e após `/adiciona_mac` / `/bloqueia_mac`. Requer **`nft`**. Com **`kmod-nft-bridge`** filtra por nome da bridge; sem ele, usa as portas atuais da bridge e revê a lista a cada `tick`. |
 | **Monitor de rede** | `/usr/bin/monitor-network` | Checagens de rede (`checks.sh`). Invocado pelo **cron**; também manual ou Telegram (`/checks`, …). **`network-monitor`** = symlink. |
 | **Bot Telegram** | `/usr/bin/monitor-bot` | Comandos: `/status`, `/checks`, checagens `/check_*`, **`/adiciona_mac`** (allowlist + nft, sem DHCP estático), **`/bloqueia_mac`** (blocklist + nft), `/nao_autorizados`, `/cancelar`, … |
 
@@ -23,7 +23,50 @@ Dependências em runtime: o `.ipk` do **monitor** declara **`netperf`** (teste d
 - **`/adiciona_mac`**: adiciona à allowlist (com **SECRET**); remove o MAC da blocklist se lá estiver; **não** cria entrada DHCP/UCI.
 - **`/bloqueia_mac`**: remove da allowlist e acrescenta à blocklist (com **SECRET**).
 
-**Fluxo ao detetar MAC desconhecido:** alerta no Telegram + mensagem com **`/bloqueio_sim <mac>`** ou **`/bloqueio_nao <mac>`**. Prazo **10 min** (`BLOCK_PROMPT_SECS` em `config.env`); **sem resposta** → MAC vai para **`mac_blocklist`** e nft é reaplicado. **`/bloqueio_nao`** evita o bloqueio automático **neste ciclo** (ficheiro em `STATE_DIR/block_prompt_ignore`). **`/bloqueia_mac`** mantém bloqueio manual com senha.
+**Fluxo ao detetar MAC desconhecido:** chega **uma** mensagem com os dados do dispositivo e comandos já preenchidos, que se podem tocar: `/adiciona_mac_<hex>`, `/bloqueio_sim_<hex>` e `/bloqueio_nao_<hex>`. O formato `/comando aa:bb:cc:dd:ee:ff` também funciona.
+
+- **Sem resposta** em `BLOCK_PROMPT_SECS` (10 min) → vai para a `mac_blocklist`. O prazo é aplicado pelo bot ou, se estiver parado, pelo cron (`tick`).
+- Antes de bloquear, o monitor confirma que o dispositivo continua na rede e não foi autorizado. Se saiu, o pedido é descartado.
+- **`/bloqueio_nao`** ignora o MAC até o router reiniciar ou até ser autorizado.
+- **Nunca são bloqueados:** interfaces do router, gateways e os MACs de `MAC_PROTECTED` (`config.env`).
+- Vizinhos `STALE` são testados com ping/ARP e só contam se responderem. Vizinhos do lado `wan`/`wan2` são ignorados.
+
+### ⚠️ Atualização para a r10
+
+Até à r9 as regras nft não bloqueavam tráfego. A partir da r10 bloqueiam, incluindo o acesso ao router e à Internet. **Antes de atualizar:**
+
+1. Rever `/etc/monitor/mac_blocklist` e apagar os MACs que não devem ficar bloqueados.
+2. Pôr na `mac_allowlist` os dispositivos conhecidos e em `MAC_PROTECTED` o PC de administração.
+3. Se `MAC_ENFORCE=1`, confirmar que a allowlist está completa.
+
+Para recuperar acesso: `nft delete table bridge monitor_acl` (consola ou série).
+
+## Configuração inválida
+
+Se `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_USER_ID` ou `SECRET` estiverem vazios ou com o valor de exemplo, aparece uma vez em `monitor.log`:
+
+```
+config: invalido - TELEGRAM_TOKEN, SECRET
+```
+
+O bot fica parado e o `monitor-network` sai com código 1. As regras de MAC continuam a ser aplicadas. Para corrigir, editar `/etc/monitor/config.env` e correr `/etc/init.d/monitor restart`.
+
+## Regra de log `MONITOR_DROP`
+
+`scan` e `portscan` só funcionam se o firewall registar as quedas com esse prefixo. O pacote **não** altera o firewall. Exemplo, a adaptar à tua zona e política:
+
+```sh
+uci add firewall rule
+uci set firewall.@rule[-1].name='MONITOR_DROP'
+uci set firewall.@rule[-1].src='guest'
+uci set firewall.@rule[-1].dest='lan'
+uci set firewall.@rule[-1].proto='all'
+uci set firewall.@rule[-1].target='DROP'
+uci set firewall.@rule[-1].log='1'
+uci commit firewall && /etc/init.d/firewall reload
+```
+
+O fw4 usa o nome da regra como prefixo (`MONITOR_DROP: `). Se nunca aparecer no `logread`, fica um aviso em `monitor.log`.
 
 Para gerar o `.ipk` só com este pacote no PC (Docker): na raiz do repo, **`make -f Makefile.ipk ipk`** → `ipk-out/monitor.ipk`.
 
@@ -43,7 +86,7 @@ Todos sob **`LOG_DIR`** (por defeito **`/var/log/monitor`**, configurável em `/
 |----------|--------|
 | `monitor.log` | `monitor_log` (ex.: falhas `getUpdates` / Telegram). |
 | `telegram_audit.log` | Ações do fluxo Telegram (cancelar, cadastro MAC, senha errada, etc.). |
-| `telegram_send_errors.log` | Falhas ao enviar mensagem HTML (`send_message_html`). |
+| `telegram_send_errors.log` | Falhas ao enviar mensagens, incluindo erros HTTP do Telegram. |
 
 **Nota:** estes ficheiros **crescem com append**; o pacote não faz rotação por tamanho. Em muitos routers **`/var/log` é tmpfs** — logs muito grandes consomem **RAM**. A limpeza diária evita crescimento indefinido.
 
@@ -62,12 +105,12 @@ Na **instalação ou atualização** do pacote (`opkg install` / `opkg upgrade`)
 | Agendamento | Comando |
 |-------------|---------|
 | Diário 14:00 | `/usr/bin/monitor-clear-logs` |
-| A cada 5 min | `/usr/bin/monitor-network tick` (WAN, failover, IP público wan/wan2, MAC) |
-| A cada 10 min | `/usr/bin/monitor-network ssh` (falhas SSH em `logread`) |
-| A cada 2 h (minuto 0) | `/usr/bin/monitor-network scan` (`MONITOR_DROP` no último minuto) |
+| A cada 5 min | `/usr/bin/monitor-network tick` (WAN, failover, IP público wan/wan2, MAC, prazos de bloqueio) |
+| A cada 10 min | `/usr/bin/monitor-network ssh` (falhas SSH nos últimos 10 min; dropbear e OpenSSH) |
+| A cada 2 h (minuto 0) | `/usr/bin/monitor-network scan` (`MONITOR_DROP`: pico por minuto desde a última execução) |
 | Diário 08:00 | `/usr/bin/monitor-network daily` (relatório) |
 | A cada 15 min | `/usr/bin/monitor-network ddos` (heurística `nf_conntrack`, se existir) |
-| A cada 15 min | `/usr/bin/monitor-network portscan` (pico de porta em `MONITOR_DROP`) |
+| A cada 15 min | `/usr/bin/monitor-network portscan` (pico de porta em `MONITOR_DROP` desde a última execução) |
 | A cada 30 min | `/usr/bin/monitor-network speed` (velocidade RX/TX no **log local**; sem alerta Telegram) |
 
 Requisitos:

@@ -5,9 +5,20 @@
 . /usr/lib/monitor/configs.sh || exit 1
 . /usr/lib/monitor/utils.sh
 . /usr/lib/monitor/telegram.sh
+. /usr/lib/monitor/mac_acl.sh
 . /usr/lib/monitor/checks.sh
 
 MODE="${1:-tick}"
+
+case "$MODE" in
+    help|-h|--help) ;;
+    *)
+        if [ "$MONITOR_CONFIG_OK" != "1" ]; then
+            echo "$0: config.env invalido: $MONITOR_CONFIG_ERRORS" >&2
+            exit 1
+        fi
+    ;;
+esac
 
 case "$MODE" in
     tick)
@@ -46,12 +57,12 @@ case "$MODE" in
     ;;
     help|-h|--help)
         echo "Uso: $0 tick|ssh|scan|daily|ddos|ddos-notify|portscan|speed|speed-notify|all"
-        echo "  tick        WAN, failover, IP público (wan/wan2), MAC allowlist (cada 5 min recomendado)"
-        echo "  ssh         Falhas SSH em logread (10 min)"
-        echo "  scan        MONITOR_DROP no ultimo minuto (2 h)"
+        echo "  tick        WAN, failover, IP público (wan/wan2), MAC allowlist e prazos de bloqueio (cada 5 min recomendado)"
+        echo "  ssh         Falhas SSH (dropbear/OpenSSH) nos ultimos 10 min"
+        echo "  scan        MONITOR_DROP: pico por minuto desde a ultima execucao (2 h)"
         echo "  daily       Relatorio diario (cron 08:00)"
         echo "  ddos        Heuristica conntrack por IP (15 min)"
-        echo "  portscan    Pico DPT em MONITOR_DROP (15 min)"
+        echo "  portscan    Pico DPT em MONITOR_DROP desde a ultima execucao (15 min)"
         echo "  speed       Velocidade RX/TX no log local (30 min; sem Telegram)"
         echo "  speed-notify  Speedtest netperf (opkg) + Telegram HTML"
         echo "  all         Todos os modulos (Telegram / manual)"
